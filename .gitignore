@@ -10,3 +10,4 @@ Frontend\public/assets
 /.repomap
 /rpf_utils/obj/
 /installer.log
+/.sentry-native

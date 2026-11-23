@@ -1,5 +1,6 @@
 psutil
 pywebview
+pythonnet
 pyinstaller
 Pillow
 markdown

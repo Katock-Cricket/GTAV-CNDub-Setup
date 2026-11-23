@@ -7,27 +7,15 @@ hook_path_legacy = os.path.join('pre_install', 'dinput8.dll')
 hook_path_enhanced = os.path.join('pre_install', 'xinput1_4.dll')
 sign_file = 'Frontend/public/assets/GTA5中配MOD说明书.md'
 sign_filename = 'GTAV_CNDub_Mod_By_CyberCricket_Bilibili.md'
-_is_installing = False
-
-
-def set_installing(value):
-    global _is_installing
-    _is_installing = value
-
-
-def is_installing():
-    global _is_installing
-    return _is_installing
-
-
+subtitle_mod_dir = 'update/update.rpf/x64/data/lang/chinesesimp_rel.rpf'
 # key: rpf_path, value: mod_dir_path
 rpfs_to_install_static = {
     'x64c.rpf': ['x64c.rpf/levels/gta5/props/lev_des/v_minigame.rpf'],
     'x64d.rpf': ['x64d.rpf/movies'],
-    'update/update.rpf': ['update/update.rpf/x64/data/lang/chinesesimp_rel.rpf',
+    'update/update.rpf': [subtitle_mod_dir,
                           'update/update.rpf/x64/movies',
                           'update/update.rpf/x64/textures'],
-    'update/update2.rpf': ['update/update.rpf/x64/data/lang/chinesesimp_rel.rpf'],
+    'update/update2.rpf': [subtitle_mod_dir],
     'x64/audio/sfx/CUTSCENE_MASTERED_ONLY.rpf': ['x64/audio/sfx/CUTSCENE_MASTERED_ONLY.rpf'],
     'x64/audio/sfx/POLICE_SCANNER.rpf': ['x64/audio/sfx/POLICE_SCANNER.rpf'],
     'x64/audio/sfx/S_FULL_AMB_F.rpf': ['x64/audio/sfx/S_FULL_AMB_F.rpf'],
@@ -54,7 +42,7 @@ mod_dir_to_module = {
     'x64c.rpf/levels/gta5/props/lev_des/v_minigame.rpf': '周边汉化',
     'x64d.rpf/movies': '周边汉化',
     'update/update.rpf/x64/movies': '主角配音',
-    'update/update.rpf/x64/data/lang/chinesesimp_rel.rpf': '配套字幕',
+    subtitle_mod_dir: '配套字幕',
     'update/update.rpf/x64/textures': '周边汉化',
     'x64/audio/sfx/CUTSCENE_MASTERED_ONLY.rpf': '剧情配音',
     'x64/audio/sfx/POLICE_SCANNER.rpf': 'NPC配音',
@@ -79,15 +67,6 @@ mod_dir_to_module = {
 }
 
 modules = ['主角配音', '剧情配音', '周边汉化', '配套字幕', 'NPC配音']
-
-
-def get_modules():
-    return modules
-
-
-def update_modules(new_modules):
-    global modules
-    modules = new_modules
 
 
 asi_loaders = [

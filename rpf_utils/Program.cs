@@ -1,11 +1,26 @@
-﻿using CodeWalker.GameFiles;
+using CodeWalker.GameFiles;
 using System;
+using System.Collections.Generic;
 using System.IO;
 
 namespace RpfUtilsLib
 {
     public static class RpfUtils
     {
+        public static bool ContainsDirectory(string rpfPath, string innerPath, string gtaFolder, bool isGen9)
+        {
+            GTA5Keys.LoadFromPath(gtaFolder, isGen9, null);
+            try
+            {
+                ReadDirectory(rpfPath, innerPath, null);
+                return true;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return false;
+            }
+        }
+
         public static string[] ImportFilesToRpf(
             string rpfPath,
             string innerPath,
@@ -13,118 +28,117 @@ namespace RpfUtilsLib
             bool isGen9,
             string[] filesToImport)
         {
-            var logs = new System.Collections.Generic.List<string>();
+            var logs = new List<string>();
 
-            try
+            GTA5Keys.LoadFromPath(gtaFolder, isGen9, null);
+            var directory = ReadDirectory(rpfPath, innerPath, logs);
+            for (var archive = directory.File; archive != null; archive = archive.Parent)
             {
-                GTA5Keys.LoadFromPath(gtaFolder, isGen9, null);
-                logs.Add("GTA5Keys loaded.");
+                archive.Encryption = RpfEncryption.OPEN;
+            }
 
-                var rootRpf = new RpfFile(rpfPath, "");
-                rootRpf.ScanStructure(
-                    status => logs.Add($"[Status] {status}"),
-                    error => logs.Add($"[Error] {error}")
-                );
-                RpfDirectoryEntry entry = null;
-                if (innerPath == "")
+            foreach (var path in filesToImport)
+            {
+                var source = new FileInfo(path);
+                if (source.Length > 0x3FFFFFFF)
                 {
-                    entry = rootRpf.Root;
+                    throw new InvalidDataException($"File too large: {path}");
                 }
-                else
-                {
-                    entry = FindEntry(rootRpf, innerPath, logs);
-                }
+
+                var data = File.ReadAllBytes(path);
+                var newFile = source.Extension.Equals(".bik", StringComparison.OrdinalIgnoreCase)
+                    ? CreateUncompressedBinkFile(directory, source.Name, data)
+                    : RpfFile.CreateFile(directory, source.Name, data);
+                logs.Add($"Imported {newFile} to {directory}");
+            }
+
+            var written = ReadDirectory(rpfPath, innerPath, null);
+            long archiveLength = new FileInfo(rpfPath).Length;
+            foreach (var path in filesToImport)
+            {
+                string name = Path.GetFileName(path);
+                var entry = written.Files.Find(file => file.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
                 if (entry == null)
                 {
-                    logs.Add("Inner directory not found.");
-                    return logs.ToArray();
+                    throw new InvalidDataException($"Imported entry is missing after reopening {rpfPath}: {name}");
                 }
 
-                foreach (var fpath in filesToImport)
+                long offset = (long)entry.FileOffset * 512;
+                long available = Math.Min(entry.File.FileSize, archiveLength - entry.File.StartPos);
+                if (offset > available || entry.GetFileSize() > available - offset)
                 {
-                    if (!File.Exists(fpath))
-                    {
-                        logs.Add($"File not found: {fpath}");
-                        continue;
-                    }
-
-                    var fi = new FileInfo(fpath);
-                    if (fi.Length > 0x3FFFFFFF)
-                    {
-                        logs.Add($"File too large: {fpath}");
-                        continue;
-                    }
-
-                    byte[] data = File.ReadAllBytes(fpath);
-                    rootRpf.Encryption = RpfEncryption.OPEN;
-                    var newFile = RpfFile.CreateFile(entry, fi.Name, data);
-                    logs.Add($"Imported {newFile.ToString()} to {entry.ToString()}");
+                    throw new InvalidDataException($"Imported entry extends outside {rpfPath}: {name}");
                 }
-            }
-            catch (Exception ex)
-            {
-                logs.Add($"Exception: {ex}");
+                if (name.EndsWith(".bik", StringComparison.OrdinalIgnoreCase) &&
+                    !IsUncompressedBink(entry, new FileInfo(path).Length))
+                {
+                    throw new InvalidDataException($"Imported Bink entry has invalid fields in {rpfPath}: {name}");
+                }
             }
 
             return logs.ToArray();
         }
 
-        private static RpfDirectoryEntry FindEntry(RpfFile rootRpf, string path, System.Collections.Generic.List<string> logs)
+        private static RpfDirectoryEntry ReadDirectory(string rpfPath, string innerPath, List<string> logs)
         {
-            path = path.Replace('/', '\\');
-            var parts = path.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
-            RpfDirectoryEntry curDir = rootRpf.Root;
-            if (curDir == null)
+            var archive = new RpfFile(rpfPath, "");
+            archive.ScanStructure(null, error => logs?.Add($"[Warning] {error}"));
+            if (archive.Root == null || archive.LastException != null)
             {
-                logs.Add("Root directory not found.");
-                return null;
+                throw new InvalidDataException($"Could not read RPF archive: {rpfPath}", archive.LastException);
             }
 
+            var directory = archive.Root;
+            var parts = innerPath.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (var part in parts)
             {
-                if (curDir == null)
+                var next = directory.Directories.Find(entry => entry.Name.Equals(part, StringComparison.OrdinalIgnoreCase));
+                if (next == null && part.EndsWith(".rpf", StringComparison.OrdinalIgnoreCase))
                 {
-                    logs.Add($"Directory not found at part: {part}");
-                    return null;
-                }
-
-                if (part.EndsWith(".rpf", StringComparison.OrdinalIgnoreCase))
-                {
-                    //logs.Add("Found RPF file: " + part);
-                    //logs.Add("Path: " + path);
-                    foreach (var entry in rootRpf.AllEntries)
+                    var file = directory.Files.Find(entry => entry.Name.Equals(part, StringComparison.OrdinalIgnoreCase));
+                    var nested = file == null ? null : directory.File.FindChildArchive(file);
+                    if (nested?.LastException != null)
                     {
-                        logs.Add(entry.Name);
-                        logs.Add(entry.Path);
-                        if (entry is RpfFileEntry fileEntry &&
-                            entry.Name.Equals(part, StringComparison.OrdinalIgnoreCase) &&
-                            entry.Path.EndsWith(path, StringComparison.OrdinalIgnoreCase))
-                        {
-                            var childRpf = rootRpf.FindChildArchive(fileEntry);
-                            if (childRpf != null)
-                            {
-                                childRpf.Encryption = RpfEncryption.OPEN;
-                                curDir = childRpf.Root;
-                                //logs.Add($"Entered child RPF: {childRpf.Name}");
-                            }
-                            break;
-                        }
+                        throw new InvalidDataException($"Could not read nested RPF archive: {nested.Path}", nested.LastException);
                     }
+                    next = nested?.Root;
                 }
-                else
+                if (next == null)
                 {
-                    curDir = curDir.Directories.Find(d =>
-                        d.NameLower.Equals(part.ToLowerInvariant()));
+                    throw new DirectoryNotFoundException($"RPF directory '{innerPath}' was not found at '{part}' in {rpfPath}");
                 }
+                directory = next;
+            }
+            return directory;
+        }
 
-                if (curDir == null)
-                {
-                    logs.Add($"Subdirectory not found: {part}");
-                    return null;
-                }
+        private static bool IsUncompressedBink(RpfFileEntry entry, long size)
+        {
+            var binary = entry as RpfBinaryFileEntry;
+            return binary != null && binary.FileSize == 0 &&
+                binary.FileUncompressedSize == size && binary.EncryptionType == 0;
+        }
+
+        private static RpfFileEntry CreateUncompressedBinkFile(RpfDirectoryEntry directory, string name, byte[] data)
+        {
+            var previous = directory.Files.Find(file => file.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+            // CodeWalker stores .awc entries verbatim. Write the payload first,
+            // then publish the final .bik name and replace the old entry in one header write.
+            string temporaryName = Guid.NewGuid().ToString("N") + ".awc";
+            var staged = RpfFile.CreateFile(directory, temporaryName, data, overwrite: false);
+            if (!IsUncompressedBink(staged, data.Length))
+            {
+                RpfFile.DeleteEntry(staged);
+                throw new InvalidDataException($"CodeWalker did not store {name} as an uncompressed binary file.");
             }
 
-            return curDir;
+            if (previous != null)
+            {
+                directory.Files.Remove(previous);
+            }
+            RpfFile.RenameEntry(staged, name);
+            return staged;
         }
     }
 }

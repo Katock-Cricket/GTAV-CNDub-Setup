@@ -3,7 +3,7 @@
     <v-card class="mx-auto">
       <v-img src="/assets/Nextgen.png" cover></v-img>
       <v-card-title>
-        GTAV中配模组-正式版v1.0
+        GTAV中配模组-正式版v1.1
       </v-card-title>
 
       <v-card-subtitle>
@@ -11,13 +11,13 @@
       </v-card-subtitle>
 
       <v-slide-y-transition>
-        <div v-if="isInstalling">
+        <div v-if="operationStatus !== 'idle'">
           <v-divider></v-divider>
           <v-card-text>
-            <v-alert v-model="logAlert" border="start" variant="tonal" color="gray" class="log-container">
+            <v-alert border="start" variant="tonal" :color="operationStatus === 'failed' ? 'error' : 'grey'" class="log-container">
               <pre>{{ latestLog }}</pre>
             </v-alert>
-            <v-progress-linear v-if="progress < 100" v-model="progress" color="blue" height="10" striped rounded
+            <v-progress-linear v-if="isInstalling" :model-value="progress" color="blue" height="10" striped rounded
               class="mb-4">
               <template v-slot:default="{ value }">
                 <strong>{{ Math.round(value) }}%</strong>
@@ -33,19 +33,20 @@
           <v-icon v-if="showInfo">mdi-chevron-up</v-icon>
           <v-icon v-else>mdi-chevron-down</v-icon>
         </v-btn>
-        <v-select v-model="selectedModules" :items="modules" :item-props="itemProps" item-title="name" label="安装配音内容"
+        <v-select :model-value="selectedModules" @update:model-value="updateSelection"
+          :disabled="isInstalling || choosingDirectory" :items="modules" :item-props="itemProps" item-title="name" label="安装配音内容"
           chips multiple density="compact" max-width="600px" class="select-container"></v-select>
         <v-spacer></v-spacer>
 
-        <v-btn color="blue" onclick="selectDirectory();" @click="resetDirectory()">
+        <v-btn color="blue" :disabled="isInstalling || choosingDirectory" @click="chooseDirectory">
           选择游戏位置
-          <v-tooltip activator="parent" id="directory " location="top">GTA5.exe或GTA5_enhanced.exe所在文件夹</v-tooltip>
+          <v-tooltip activator="parent" location="top">{{ directory || 'GTA5.exe 或 GTA5_Enhanced.exe 所在文件夹' }}</v-tooltip>
         </v-btn>
-        <v-btn color="orange" onclick="install();" @click="resetProgress()">
+        <v-btn color="orange" :disabled="isInstalling || choosingDirectory" @click="runOperation('install')">
           安装模组
           <v-tooltip activator="parent" id="install " location="top">一键自动安装所选配音内容</v-tooltip>
         </v-btn>
-        <v-btn color="red" @click="uninstallDialog = true">
+        <v-btn color="red" :disabled="isInstalling || choosingDirectory" @click="uninstallDialog = true">
           卸载模组
           <v-tooltip activator="parent" id="uninstall " location="top">自动卸载中配模组</v-tooltip>
         </v-btn>
@@ -70,7 +71,7 @@
           </v-card-text>
           <v-card-actions>
             <v-spacer></v-spacer>
-            <v-btn color="red" onclick="uninstall();" @click="uninstallDialog = false; isInstalling = true;">确认卸载
+            <v-btn color="red" :disabled="isInstalling || choosingDirectory" @click="runOperation('uninstall')">确认卸载
             </v-btn>
             <v-btn color="blue" @click="uninstallDialog = false">取消</v-btn>
           </v-card-actions>
@@ -139,26 +140,37 @@
 }
 </style>
 <script lang="ts">
-import MarkdownIt from 'markdown-it'
-import { ref } from 'vue';
+import MarkdownIt from 'markdown-it';
 import 'github-markdown-css';
 
+type Status = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+type InstallerApi = {
+  get_directory(): Promise<string>;
+  select_directory(): Promise<string>;
+  install(modules: string[]): Promise<boolean>;
+  uninstall(): Promise<boolean>;
+  operation_status(): Promise<{ status: Status, progress: number, message: string }>;
+};
+const requiredModules = ['主角配音', '剧情配音'];
 
-declare function getInstallProgress(): Promise<number>;
-
-declare function getLog(): Promise<string>;
-
-declare function updateModules(selectedModules: string[]): any;
+function installerApi() {
+  const api = (window as Window & { pywebview?: { api?: InstallerApi } }).pywebview?.api;
+  if (!api) throw new Error('安装器接口尚未就绪，请稍后再试');
+  return api;
+}
 
 export default {
   data: () => ({
     showInfo: false,
+    active: true,
+    choosingDirectory: false,
+    directory: '',
     isInstalling: false,
+    operationStatus: 'idle' as Status,
     progress: 0,
-    latestLog: "等待安装开始...",
-    logAlert: true,
-    updateInterval: null as number | null,
-    Info: ref(''),
+    latestLog: '',
+    pollTimer: null as number | null,
+    Info: '',
     modules: [{
       name: '主角配音',
       tip: '[必选]真人配音，常见角色包括三主角在大世界中的触发式语音'
@@ -169,7 +181,7 @@ export default {
     },
     {
       name: '周边汉化',
-      tip: '[可选]真人配音，部分电视节目；部分剧情涉及的贴图汉化，最新版GTA可能报错。'
+      tip: '[可选]真人配音，部分电视节目、部分剧情涉及贴图汉化。'
     },
     {
       name: '配套字幕',
@@ -179,35 +191,30 @@ export default {
       name: 'NPC配音',
       tip: '[可选]AI配音，覆盖几乎所有路人NPC的语音(7万+条)，质量一般'
     }],
-    selectedModules: [''],
+    selectedModules: [...requiredModules],
     uninstallDialog: false,
   }),
   async created() {
     try {
-      let md = new MarkdownIt();
-      let response = await fetch('/assets/GTA5中配MOD说明书.md');
-      let text = await response.text();
-      this.Info = md.render(text); //传入文本
-      // 将info中的<a href替换为<a target="_blank" href，以便在新窗口打开
-      this.Info = this.Info.replace(/<a href/g, '<a target="_blank" href');
-      console.log('加载 markdown 文件成功:', this.Info);
+      const response = await fetch('/assets/GTA5中配MOD说明书.md');
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      this.Info = new MarkdownIt().render(await response.text())
+        .replace(/<a href/g, '<a target="_blank" href');
     } catch (error) {
       console.error('加载 markdown 文件失败:', error);
       this.Info = '<p>加载信息失败，请检查说明文档是否存在</p>';
     }
   },
-  beforeMount() {
-    this.selectedModules = this.modules.filter(item =>
-      item.name === '主角配音' ||
-      item.name === '剧情配音'
-    ).map(item => item.name);
+  mounted() {
+    window.addEventListener('pywebviewready', this.readDirectory);
+    if ((window as Window & { pywebview?: unknown }).pywebview) void this.readDirectory();
   },
   methods: {
     itemProps(item: { name: string, tip: string }) {
       return {
         title: item.name,
         subtitle: item.tip,
-      }
+      };
     },
     DownloadUrl() {
       window.open('https://space.bilibili.com/37706580', '_blank');
@@ -215,58 +222,68 @@ export default {
     GameVideo() {
       window.open('https://v-cn.gtamodx.com/', '_blank');
     },
-    startUpdateInterval() {
-      this.updateInterval = setInterval(() => {
-        getInstallProgress().then(progress => {
-          this.progress = progress;
-        });
-        getLog().then(log => {
-          this.latestLog = log;
-        });
-      }, 1000);
+    updateSelection(selection: string[]) {
+      this.selectedModules = [...new Set([...requiredModules, ...selection])];
     },
-    resetDirectory() {
-      this.isInstalling = false;
-    },
-    resetProgress() {
-      this.isInstalling = true;
-      this.progress = 0;
-      this.latestLog = "等待操作开始...";
-    },
-  },
-  watch: {
-    isInstalling(newVal) {
-      if (newVal === true) {
-        this.startUpdateInterval();
-      } else if (this.updateInterval) {
-        clearInterval(this.updateInterval);
-        this.updateInterval = null;
+    async readDirectory() {
+      try {
+        const directory = await installerApi().get_directory();
+        if (this.active) this.directory = directory;
+      } catch (error) {
+        console.error(error);
       }
     },
-    selectedModules: {
-      handler(newVal: any) {
-        // 如果必选项未选中，则自动加在前面
-        let frozenModules = this.modules.filter(item =>
-          item.name === '主角配音' ||
-          item.name === '剧情配音'
-        ).map(item => item.name);
-
-        frozenModules.forEach(item => {
-          if (!newVal.some((selectedItem: string) => selectedItem === item)) {
-            newVal.unshift(item);
-          }
-        });
-        this.selectedModules = newVal;
-        updateModules(this.selectedModules);
-
-      },
-      deep: true
-    }
+    async chooseDirectory() {
+      if (this.isInstalling || this.choosingDirectory) return;
+      this.choosingDirectory = true;
+      try {
+        this.directory = await installerApi().select_directory();
+      } catch (error) {
+        this.showError(error);
+      } finally {
+        this.choosingDirectory = false;
+      }
+    },
+    async runOperation(action: 'install' | 'uninstall') {
+      if (this.isInstalling || this.choosingDirectory) return;
+      this.uninstallDialog = false;
+      this.isInstalling = true;
+      this.operationStatus = 'running';
+      this.progress = 0;
+      this.latestLog = '正在启动操作…';
+      try {
+        const api = installerApi();
+        if (action === 'install') await api.install(this.selectedModules);
+        else await api.uninstall();
+        await this.refreshOperation();
+      } catch (error) {
+        this.showError(error);
+      }
+    },
+    async refreshOperation() {
+      try {
+        const operation = await installerApi().operation_status();
+        if (!this.active) return;
+        this.latestLog = operation.message;
+        this.progress = operation.progress;
+        this.operationStatus = operation.status;
+        this.isInstalling = operation.status === 'running';
+        if (this.isInstalling)
+          this.pollTimer = window.setTimeout(() => void this.refreshOperation(), 500);
+      } catch (error) {
+        this.showError(error);
+      }
+    },
+    showError(error: unknown) {
+      this.isInstalling = false;
+      this.operationStatus = 'failed';
+      this.latestLog = error instanceof Error ? error.message : String(error);
+    },
   },
   beforeUnmount() {
-    if (this.updateInterval) {
-      clearInterval(this.updateInterval);
-    }
-  }
-}
+    this.active = false;
+    window.removeEventListener('pywebviewready', this.readDirectory);
+    if (this.pollTimer !== null) window.clearTimeout(this.pollTimer);
+  },
+};
 </script>

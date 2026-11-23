@@ -1,231 +1,327 @@
 import datetime
+import os
 import shutil
+import sys
+import tempfile
 import threading
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Tuple, List
+from pathlib import Path
 
-from config import *
-from gta_utils import import2rpf
+from config import (
+    cn_dub_mod, hook_path_enhanced, hook_path_legacy, mod_dir_to_module,
+    modloader_path_enhanced, modloader_path_legacy, modules, rpfs_to_install_static,
+    sign_filename, subtitle_mod_dir,
+)
 
-installed_count = 0
-total_count = len(rpfs_to_install_static)
-log_cache = ''
+PACKAGE_DIR = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
+LOG_PATH = PACKAGE_DIR / 'installer.log'
 
-game_dir = ''
-mods_path = ''
-is_enhanced = False
-
-
-def get_install_progress():
-    return (installed_count / total_count) * 100
-
-
-def install_modloader():
-    if game_dir == '' or mods_path == '':
-        raise AssertionError('游戏目录、mods目录或解压后的MOD目录未设置')
-
-    if is_enhanced:
-        if not os.path.exists(os.path.join(game_dir, 'OpenRPF.asi')):
-            shutil.copy(modloader_path_enhanced, os.path.join(game_dir, 'OpenRPF.asi'))
-            append_output("提示: OpenRPF.asi, 已自动为你安装")
-        if not os.path.exists(os.path.join(game_dir, 'xinput1_4.dll')):
-            shutil.copy(hook_path_enhanced, os.path.join(game_dir, 'xinput1_4.dll'))
-            append_output("提示: 未安装asi_loader, xinput1_4.dll")
-    else:
-        if not os.path.exists(os.path.join(game_dir, 'OpenIV.asi')):
-            shutil.copy(modloader_path_legacy, os.path.join(game_dir, 'OpenIV.asi'))
-            append_output("提示: 未安装OpenIV.asi, 已自动为你安装")
-        if not os.path.exists(os.path.join(game_dir, 'dinput8.dll')):
-            shutil.copy(hook_path_legacy, os.path.join(game_dir, 'dinput8.dll'))
-            append_output("提示: 未安装asi_loader, 已自动为你安装dinput8.dll")
- 
-
-def import_dir_to_rpf(rpf_dir_in_mod: str, rpf_name: str, rpf_in_game: str, rpf_in_modloader: str):
-    global installed_count
-
-    if not os.path.exists(rpf_in_modloader):
-        os.makedirs(os.path.dirname(rpf_in_modloader), exist_ok=True)
-        shutil.copy(rpf_in_game, rpf_in_modloader)
-        append_output(f'拷贝{rpf_name}完成')
-
-    append_output(f'导入MOD到{rpf_name}中...')
-
-    if is_enhanced and os.path.exists(os.path.join(rpf_dir_in_mod, 'enhanced')):
-        rpf_dir_in_mod = os.path.join(rpf_dir_in_mod, 'enhanced')
-    #     append_output(f'正在使用增强版mod文件{rpf_dir_in_mod}...')
-    # else:
-    #     append_output(f'正在使用传承版mod文件{rpf_dir_in_mod}...')
-    success, msg = import2rpf(rpf_dir_in_mod, rpf_in_modloader, is_enhanced, game_dir)
-    return success, msg
+_state_lock = threading.RLock()
+_state = {'status': 'idle', 'progress': 0, 'message': ''}
+_shutdown_requested = threading.Event()
+_operation_thread = None
+_log_error = ''
 
 
-def install_an_rpf(rpf_path: str, mod_dir_paths: List[str]) -> Tuple[bool, str]:
-    if game_dir == '' or mods_path == '':
-        raise AssertionError('游戏目录、mods目录或解压后的MOD目录未设置')
+class _OperationCancelled(Exception):
+    pass
 
-    global installed_count
-    rpf_name = os.path.basename(rpf_path).split('.')[0]
-    rpf_in_game = os.path.join(game_dir, rpf_path)
 
-    append_output(f'开始安装: {rpf_name}')
-    if not os.path.exists(rpf_in_game):
-        append_output(f'原{rpf_name} 不存在，跳过')
-        installed_count += 1
-        return True, ''
-    if rpf_path == 'update/update2.rpf' and is_enhanced:
-        append_output(f'跳过{rpf_name}，增强版不支持配套字幕')
-        installed_count += 1
-        return True, ''
-    if rpf_path == 'x64c.rpf' and is_enhanced:
-        append_output(f'跳过{rpf_name}，增强版不支持部分贴图汉化')
-        installed_count += 1
-        return True, ''
+def request_shutdown():
+    with _state_lock:
+        _shutdown_requested.set()
+        return _operation_thread
 
-    rpf_in_modloader = os.path.join(mods_path, rpf_path)
 
-    for mod_dir_path in mod_dir_paths:
-        module = mod_dir_to_module[mod_dir_path]
-        if module not in get_modules():
-            append_output(f'未选择{mod_dir_path}，跳过')
+def _check_cancelled():
+    if _shutdown_requested.is_set():
+        raise _OperationCancelled()
+
+
+def get_operation_status():
+    with _state_lock:
+        result = _state.copy()
+        if _shutdown_requested.is_set() and result['status'] == 'running':
+            result['message'] = '正在取消操作，等待当前归档安全停止…'
+        if _log_error:
+            result['message'] += f'\n日志文件写入失败：{_log_error}'
+        return result
+
+
+def append_output(message, *, detail=None):
+    global _log_error
+    with _state_lock:
+        _state['message'] = message
+        try:
+            with LOG_PATH.open('a', encoding='utf-8') as log_file:
+                timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                log_file.write(f'[{timestamp}] {message}\n')
+                if detail:
+                    log_file.write(detail + '\n')
+        except OSError as exc:
+            _log_error = str(exc)
+
+
+def _set_progress(completed, total):
+    with _state_lock:
+        _state['progress'] = int(completed * 100 / total)
+
+
+def _check_game_version(game_dir):
+    enhanced = (game_dir / 'GTA5_Enhanced.exe').is_file()
+    if not ((enhanced or (game_dir / 'GTA5.exe').is_file()) and
+            (game_dir / 'x64').is_dir() and (game_dir / 'update').is_dir()):
+        raise ValueError('游戏目录无效，请选择 GTA5.exe 或 GTA5_Enhanced.exe 所在的文件夹')
+    append_output(f'游戏目录已识别为{"增强版" if enhanced else "传承版"}')
+    return enhanced
+
+
+def _mod_archive(game_dir, relative_path):
+    mods_dir = (game_dir / 'mods').resolve()
+    target = mods_dir / relative_path
+    resolved = target.resolve()
+    if mods_dir not in resolved.parents or resolved == (game_dir / relative_path).resolve():
+        raise ValueError(f'Mods 归档路径指向异常位置：{target}')
+    if target.is_symlink():
+        raise ValueError(f'Mods 归档是符号链接：{target}')
+    return target
+
+
+def _install_modloader(game_dir, enhanced):
+    paths = (modloader_path_enhanced, hook_path_enhanced) if enhanced else (
+        modloader_path_legacy, hook_path_legacy)
+    for relative_path in paths:
+        _check_cancelled()
+        source = PACKAGE_DIR / relative_path
+        target = game_dir / source.name
+        if target.is_file():
             continue
+        with tempfile.TemporaryDirectory(prefix='.cndub-', dir=game_dir) as directory:
+            staged = Path(directory) / source.name
+            shutil.copyfile(source, staged)
+            _publish_file(staged, target)
+        append_output(f'已安装 {source.name}')
 
-        rpf_dir_in_mod = os.path.join(cn_dub_mod, mod_dir_path)
-        if not os.path.exists(rpf_dir_in_mod) or not os.listdir(rpf_dir_in_mod):
-            append_output(f'MOD {rpf_name} 不存在或为空，可能尚未制作，敬请等待后续更新')
+
+def _archive_inputs(enhanced, selected, directories):
+    inputs = []
+    for directory in directories:
+        _check_cancelled()
+        if mod_dir_to_module[directory] not in selected:
             continue
-
-        success, msg = import_dir_to_rpf(rpf_dir_in_mod, rpf_name, rpf_in_game, rpf_in_modloader)
-        append_output(msg)
-        if not success:
-            return False, msg
-
-    append_output(f'{rpf_name} 安装完成')
-    installed_count += 1
-    return True, ''
-
-
-def append_output(text):
-    print(text)
-    with open('installer.log', 'a', encoding='utf-8') as f:
-        f.write(f'[{datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] {text}\n')
-    global log_cache
-    log_cache = text + '\n'
+        source = PACKAGE_DIR / cn_dub_mod / directory
+        if enhanced and (source / 'enhanced').is_dir():
+            source /= 'enhanced'
+        if source.is_dir() and any(
+                file.is_file() and file.name != sign_filename for file in source.iterdir()):
+            inputs.append(source)
+        else:
+            append_output(f'跳过 {directory}：模组文件缺失或为空')
+    return inputs
 
 
-def get_output():
-    return log_cache
+def _find_subtitle_archive(game_dir):
+    from gta_utils import has_rpf_directory
+
+    source = PACKAGE_DIR / cn_dub_mod / subtitle_mod_dir
+    for path in ('update/update2.rpf', 'update/update.rpf'):
+        _check_cancelled()
+        original = game_dir / path
+        if not original.is_file():
+            continue
+        try:
+            target = _mod_archive(game_dir, path)
+            archive = target if target.exists() else original
+            if has_rpf_directory(str(source), str(archive), False, str(game_dir)):
+                return path
+        except (OSError, RuntimeError, ValueError) as exc:
+            append_output(f'无法检查 {path} 的字幕目录：{exc}')
+    return None
 
 
-def check_game_version() -> Tuple[bool, str]:
-    global is_enhanced
-    if (not os.path.exists(game_dir) or
-            not os.path.exists(os.path.join(game_dir, 'x64')) or
-            not os.path.exists(os.path.join(game_dir, 'update'))):
-        return False, '游戏目录无效，请检查路径是否正确'
-
-    if os.path.exists(os.path.join(game_dir, 'GTA5_Enhanced.exe')):
-        is_enhanced = True
-        return True, '游戏目录已识别为增强版'
-
-    is_enhanced = False
-    return True, '游戏目录已识别为传承版'
+def _copy_archive(source, staged):
+    _check_cancelled()
+    with source.open('rb') as original, staged.open('wb') as temporary:
+        while True:
+            _check_cancelled()
+            data = original.read(4 * 1024 * 1024)
+            if not data:
+                return
+            temporary.write(data)
 
 
-def install_pipeline():
+def _publish_file(staged, target):
+    with _state_lock:
+        _check_cancelled()
+        os.replace(staged, target)
+
+
+def _install_archive(game_dir, enhanced, relative_path, inputs):
+    _check_cancelled()
+    from gta_utils import import2rpf
+
+    original = game_dir / relative_path
+    target = _mod_archive(game_dir, relative_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # NG archive keys depend on the basename. Stage in the same volume under that name.
+    with tempfile.TemporaryDirectory(prefix='.cndub-', dir=target.parent) as directory:
+        staged = Path(directory) / target.name
+        _copy_archive(target if target.exists() else original, staged)
+        for source in inputs:
+            _check_cancelled()
+            detail = import2rpf(str(source), str(staged), enhanced, str(game_dir),
+                                check_cancelled=_check_cancelled)
+            _check_cancelled()
+            append_output(f'已导入 {source.name} 到 {relative_path}', detail=detail)
+        _publish_file(staged, target)
+
+
+def _install(game_dir, enhanced, selected):
+    if not selected:
+        raise ValueError('请至少选择一个要安装的模块')
+    if not (PACKAGE_DIR / cn_dub_mod).is_dir():
+        raise FileNotFoundError(f'未找到模组文件夹：{PACKAGE_DIR / cn_dub_mod}')
+    subtitle_archive = None
+    subtitle_notice = ''
+    if mod_dir_to_module[subtitle_mod_dir] in selected:
+        if enhanced:
+            subtitle_notice = '增强版不支持配套字幕'
+        else:
+            subtitle_archive = _find_subtitle_archive(game_dir)
+            if subtitle_archive is None:
+                subtitle_notice = '未在 update2.rpf 或 update.rpf 中找到可用的配套字幕目录'
+            else:
+                append_output(f'配套字幕将导入 {subtitle_archive}')
+        if subtitle_notice:
+            append_output(f'跳过配套字幕：{subtitle_notice}')
+
+    archives = []
+    for path, directories in rpfs_to_install_static.items():
+        if enhanced and path in ('update/update2.rpf', 'x64c.rpf'):
+            continue
+        inputs = _archive_inputs(enhanced, selected, [
+            directory for directory in directories
+            if directory != subtitle_mod_dir or path == subtitle_archive
+        ])
+        if not inputs:
+            continue
+        if not (game_dir / path).is_file():
+            append_output(f'跳过 {path}：游戏原始归档不存在')
+            continue
+        archives.append((path, inputs))
+    if not archives:
+        raise RuntimeError(subtitle_notice or '没有可安装的模组归档，请检查已选模块和模组文件')
+
+    _install_modloader(game_dir, enhanced)
+    installed = 0
+    failures = []
+    workers = min(4, len(archives), os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {
+            executor.submit(_install_archive, game_dir, enhanced, path, inputs): path
+            for path, inputs in archives
+        }
+        try:
+            for completed, future in enumerate(as_completed(futures), 1):
+                _check_cancelled()
+                path = futures[future]
+                try:
+                    future.result()
+                    installed += 1
+                    append_output(f'{path} 安装完成')
+                except _OperationCancelled:
+                    raise
+                except Exception as exc:
+                    error = f'{path}：{exc}'
+                    failures.append(error)
+                    append_output(f'安装失败 {error}', detail=traceback.format_exc())
+                _set_progress(completed, len(futures))
+        finally:
+            if _shutdown_requested.is_set():
+                for future in futures:
+                    future.cancel()
+
+    _check_cancelled()
+    if failures:
+        raise RuntimeError(f'已安装 {installed} 个归档，失败 {len(failures)} 个\n' + '\n'.join(failures))
+    message = f'安装完成！已更新 {installed} 个 RPF 归档'
+    if subtitle_notice:
+        message += f'\n跳过配套字幕：{subtitle_notice}'
+    return message
+
+
+def _uninstall(game_dir):
+    failures = []
+    removed = 0
+    for completed, path in enumerate(rpfs_to_install_static, 1):
+        _check_cancelled()
+        try:
+            target = _mod_archive(game_dir, path)
+            with _state_lock:
+                _check_cancelled()
+                exists = target.exists()
+                if exists:
+                    target.unlink()
+            if exists:
+                removed += 1
+                append_output(f'已删除 {path}')
+        except (OSError, ValueError) as exc:
+            failures.append(f'{path}：{exc}')
+        _set_progress(completed, len(rpfs_to_install_static))
+    if failures:
+        raise RuntimeError(f'已卸载 {removed} 个归档，失败 {len(failures)} 个\n' + '\n'.join(failures))
+    return f'卸载完成！已删除 {removed} 个 RPF 归档'
+
+
+def _run_operation(action, game_directory, selected):
+    status = 'failed'
     try:
-        append_output("开始安装...完成前请勿关闭安装器")
-        global installed_count
-        installed_count = 0
-
-        check, msg = check_game_version()
-        append_output(msg)
-        if not check:
-            return
-
-        os.system('chcp 65001 > nul')
-
-        if not os.path.exists(mods_path):
-            os.makedirs(mods_path)
-            append_output("提示: mods目录不存在，已自动创建")
-
-        install_modloader()
-
-        # 获取逻辑处理器数量
-        cpu_count = os.cpu_count()
-        if cpu_count is None:
-            cpu_count = 1
-        append_output(f'CPU逻辑处理器数量: {cpu_count}')
-        if cpu_count >= 4:
-            # 使用线程池并行安装RPF，最多8个同时安装
-            append_output('并行安装RPF文件...')
-            with ThreadPoolExecutor(max_workers=max(8, cpu_count - 2)) as executor:
-                futures = []
-                for _, (rpf_path, mod_dir_path) in enumerate(rpfs_to_install_static.items()):  # paks的idx是static的idx
-                    future = executor.submit(install_an_rpf, rpf_path, mod_dir_path)
-                    futures.append(future)
-
-                for future in as_completed(futures):
-                    # try:
-                    success, msg = future.result()
-                    if not success:
-                        raise Exception(msg)
-                    # except Exception as e:
-                    #     append_output(f"安装过程中出现错误: {str(e)}")
-        else:
-            # 串行安装
-            append_output('串行安装RPF文件...')
-            for _, (rpf_path, mod_dir_path) in enumerate(rpfs_to_install_static.items()):  # paks的idx是static的idx
-                # try:
-                success, msg = install_an_rpf(rpf_path, mod_dir_path)
-                if not success:
-                    raise Exception(msg)
-                # except Exception as e:
-                #     append_output(f"安装过程中出现错误: {str(e)}")
-
-        if installed_count == total_count:
-            append_output('安装完成！')
-        else:
-            append_output(f'安装结束，发生错误')
-
-    except Exception as e:
-        append_output(f"错误: {str(e)}")
+        _check_cancelled()
+        append_output(f'开始{action}，完成前请勿关闭安装器')
+        if not game_directory or not game_directory.strip():
+            raise ValueError('请先选择游戏目录')
+        game_dir = Path(game_directory).resolve()
+        enhanced = _check_game_version(game_dir)
+        message = _install(game_dir, enhanced, selected) if action == '安装' else _uninstall(game_dir)
+        _check_cancelled()
+        append_output(message)
+        status = 'succeeded'
+    except _OperationCancelled:
+        status = 'cancelled'
+        append_output(f'已取消{action}，已完成的归档操作保留')
+    except Exception as exc:
+        append_output(f'{action}失败：{exc}', detail=traceback.format_exc())
     finally:
-        set_installing(False)
+        with _state_lock:
+            _state['status'] = status
 
 
-def install_main(new_game_dir):
-    global game_dir, mods_path
-    if is_installing():
-        append_output("正在执行操作，请勿操作")
-        return
+def _start_operation(action, game_directory, selected=()):
+    global _log_error, _operation_thread
+    with _state_lock:
+        if _shutdown_requested.is_set() or _state['status'] == 'running':
+            return False
+        _log_error = ''
+        _state.update(status='running', progress=0, message=f'正在启动{action}…')
+        try:
+            _operation_thread = threading.Thread(
+                target=_run_operation, args=(action, game_directory, selected), daemon=False
+            )
+            _operation_thread.start()
+        except Exception as exc:
+            _operation_thread = None
+            append_output(f'{action}启动失败：{exc}')
+            _state['status'] = 'failed'
+    return True
 
-    set_installing(True)
-    game_dir = new_game_dir
-    mods_path = os.path.join(game_dir, 'mods')
-    if os.path.exists('installer.log'):
-        os.remove('installer.log')
-    threading.Thread(target=install_pipeline, daemon=True).start()
+
+def install_main(game_directory, selected_modules=None):
+    selected = frozenset(modules if selected_modules is None else (
+        name for name in modules if name in selected_modules
+    ))
+    return _start_operation('安装', game_directory, selected)
 
 
-def uninstall_main(new_game_dir):
-    global game_dir, mods_path
-    if is_installing():
-        append_output("正在执行操作，请稍后再试")
-        return
-
-    set_installing(True)
-    game_dir = new_game_dir
-    mods_path = os.path.join(game_dir, 'mods')
-
-    check, msg = check_game_version()
-    append_output(msg)
-    if not check:
-        return
-
-    append_output("开始卸载...完成前请勿关闭安装器")
-    for rpf_path, _ in rpfs_to_install_static.items():
-        rpf_in_mods = os.path.join(mods_path, rpf_path)
-        if os.path.exists(rpf_in_mods):
-            os.remove(rpf_in_mods)
-            append_output(f'删除{rpf_path}完成')
-    append_output('卸载完成！')
+def uninstall_main(game_directory):
+    return _start_operation('卸载', game_directory)

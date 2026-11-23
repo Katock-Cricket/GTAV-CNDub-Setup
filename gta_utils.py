@@ -1,71 +1,68 @@
 import os
 import sys
-from typing import List
+import threading
 
 import clr
-from typing_extensions import Tuple
 
 ROOT_DIR = os.path.dirname(os.path.realpath(__file__))
-sys.path.append(os.path.join(ROOT_DIR, 'gtautil'))
-clr.AddReference("RPFUtilsLib")
+DLL_DIR = os.path.join(ROOT_DIR, 'gtautil')
+sys.path.append(DLL_DIR)
+clr.AddReference(os.path.join(DLL_DIR, 'RPFUtilsLib.dll'))
 from RpfUtilsLib import RpfUtils
+
+# CodeWalker mutates shared game keys and name indexes during import.
+_import_lock = threading.Lock()
 
 
 def get_inner_path(input_path: str, rpf_path: str) -> str:
-    rpf_name = os.path.basename(rpf_path)
+    rpf_name = os.path.basename(rpf_path).casefold()
     if rpf_name == 'update2.rpf':
-        rpf_name = 'update.rpf'  # 兼容update2.rpf，依旧从update.rpf中获取内部路径
-
-    # 标准化路径，确保路径分隔符一致
-    normalized_input = os.path.normpath(input_path)
-    parts = normalized_input.split(os.sep)
-
+        rpf_name = 'update.rpf'
+    parts = os.path.normpath(input_path).split(os.sep)
     try:
-        # 找到rpf_name在输入路径中的位置
-        rpf_index = parts.index(rpf_name)
-    except ValueError:
-        return f"错误：输入路径中不包含目标RPF文件名 '{rpf_name}'"
+        index = [part.casefold() for part in parts].index(rpf_name)
+    except ValueError as exc:
+        raise ValueError(f"模组路径中找不到对应归档 {rpf_name}：{input_path}") from exc
 
-    # 获取rpf_name之后的部分
-    remaining_parts = parts[rpf_index + 1:]
-
-    if not remaining_parts:
-        # 如果input_path就是rpf文件本身，没有内部路径
-        inner_path = ""
-    else:
-        if os.path.isfile(input_path):
-            # 如果是文件，去掉最后一个文件名部分
-            inner_path = os.path.join(*remaining_parts[:-1])
-        else:
-            # 如果是文件夹，保留全部剩余部分
-            inner_path = os.path.join(*remaining_parts)
-
-    if 'enhanced' in inner_path.lower():
-        # 去掉enhanced文件夹，因为inner_path是对RPF文件说的,enhanced是mod的内部文件夹
-        inner_path = os.path.join(*inner_path.split(os.sep)[:-1])
-    return inner_path
+    remaining = parts[index + 1:]
+    if os.path.isfile(input_path):
+        remaining = remaining[:-1]
+    if remaining and remaining[-1].casefold() == 'enhanced':
+        remaining = remaining[:-1]
+    return os.sep.join(remaining)
 
 
-def import2rpf(input_dir: str, rpf_path: str, is_gen9: bool, gta_folder: str) -> Tuple[bool, str]:
+def has_rpf_directory(input_dir: str, rpf_path: str, is_gen9: bool, gta_folder: str) -> bool:
     inner_path = get_inner_path(input_dir, rpf_path)
-    # 从input_dir中获取待导入的文件或文件夹列表
-    files_to_import = [os.path.join(input_dir, f) for f in os.listdir(input_dir) if
-                       os.path.isfile(os.path.join(input_dir, f))]
-    print(rpf_path, inner_path, is_gen9, gta_folder, files_to_import)
-    logs: List[str] = RpfUtils.ImportFilesToRpf(rpf_path, inner_path, gta_folder, is_gen9, files_to_import)
-    if not logs:
-        return False, "导入失败"
-    # 拼接输出信息
-    output = ""
-    for log in logs:
-        output += log + "\n"
-    print(output)
-    return True, output
+    try:
+        with _import_lock:
+            return RpfUtils.ContainsDirectory(rpf_path, inner_path, gta_folder, is_gen9)
+    except Exception as exc:
+        reason = getattr(exc, 'Message', None) or str(exc)
+        raise RuntimeError(f'读取 {rpf_path} 失败：{reason}') from exc
 
 
-if __name__ == '__main__':
-    RPF_PATH = r"F:/GTAVE/mods/x64/audio/sfx/PAIN.rpf"
-    INPUT_DIR = "gta5_chinese_dubbed/x64/audio/sfx/PAIN.rpf"
-    GTA_FOLDER = "F:/GTAVE"
-    ret, msg = import2rpf(INPUT_DIR, RPF_PATH, True, GTA_FOLDER)
-    print(msg)
+def import2rpf(input_dir: str, rpf_path: str, is_gen9: bool, gta_folder: str, *,
+               check_cancelled=None) -> str:
+    if check_cancelled is not None:
+        check_cancelled()
+    inner_path = get_inner_path(input_dir, rpf_path)
+    with os.scandir(input_dir) as entries:
+        files = sorted(entry.path for entry in entries if entry.is_file())
+    if not files:
+        raise ValueError(f'没有可导入的文件：{input_dir}')
+
+    with _import_lock:
+        if check_cancelled is not None:
+            check_cancelled()
+        try:
+            logs = list(RpfUtils.ImportFilesToRpf(rpf_path, inner_path, gta_folder, is_gen9, files))
+        except Exception as exc:
+            reason = getattr(exc, 'Message', None) or str(exc)
+            raise RuntimeError(f'导入 {input_dir} 失败：{reason}') from exc
+    imported = sum(log.startswith('Imported ') for log in logs)
+    if imported != len(files):
+        errors = [log for log in logs if not log.startswith(('[Status]', 'Imported '))]
+        detail = '\n'.join(errors)
+        raise RuntimeError(f'RPF 导入未完成（{imported}/{len(files)}）\n{detail}')
+    return '\n'.join(logs)
