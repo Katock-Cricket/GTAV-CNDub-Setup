@@ -2,11 +2,12 @@ import datetime
 import os
 import shutil
 import sys
-import tempfile
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from config import (
     cn_dub_mod, hook_path_enhanced, hook_path_legacy, mod_dir_to_module,
@@ -88,6 +89,18 @@ def _mod_archive(game_dir, relative_path):
     return target
 
 
+@contextmanager
+def _staging_directory(parent):
+    # TemporaryDirectory uses mode 0o700, which can create a private Windows
+    # ACL. Files moved out of that directory on the same volume keep that ACL.
+    directory = parent / f'.cndub-{uuid4().hex}'
+    directory.mkdir()
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory)
+
+
 def _install_modloader(game_dir, enhanced):
     paths = (modloader_path_enhanced, hook_path_enhanced) if enhanced else (
         modloader_path_legacy, hook_path_legacy)
@@ -95,13 +108,22 @@ def _install_modloader(game_dir, enhanced):
         _check_cancelled()
         source = PACKAGE_DIR / relative_path
         target = game_dir / source.name
-        if target.is_file():
+        if target.is_symlink():
+            append_output(f'保留已有加载器链接 {target.name}')
             continue
-        with tempfile.TemporaryDirectory(prefix='.cndub-', dir=game_dir) as directory:
-            staged = Path(directory) / source.name
-            shutil.copyfile(source, staged)
+        existing = target.is_file()
+        if existing and (not source.is_file() or
+                         target.stat().st_size != source.stat().st_size or
+                         target.read_bytes() != source.read_bytes()):
+            append_output(f'保留已有加载器 {target.name}')
+            continue
+        # Republish a bundled loader on reinstall to repair its old ACL.
+        with _staging_directory(game_dir) as directory:
+            staged = directory / source.name
+            _copy_file(source, staged)
             _publish_file(staged, target)
-        append_output(f'已安装 {source.name}')
+        action = '已重新部署' if existing else '已安装'
+        append_output(f'{action} {source.name}')
 
 
 def _archive_inputs(enhanced, selected, directories):
@@ -140,9 +162,9 @@ def _find_subtitle_archive(game_dir):
     return None
 
 
-def _copy_archive(source, staged):
+def _copy_file(source, staged):
     _check_cancelled()
-    with source.open('rb') as original, staged.open('wb') as temporary:
+    with source.open('rb') as original, staged.open('xb') as temporary:
         while True:
             _check_cancelled()
             data = original.read(4 * 1024 * 1024)
@@ -165,9 +187,9 @@ def _install_archive(game_dir, enhanced, relative_path, inputs):
     target = _mod_archive(game_dir, relative_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     # NG archive keys depend on the basename. Stage in the same volume under that name.
-    with tempfile.TemporaryDirectory(prefix='.cndub-', dir=target.parent) as directory:
-        staged = Path(directory) / target.name
-        _copy_archive(target if target.exists() else original, staged)
+    with _staging_directory(target.parent) as directory:
+        staged = directory / target.name
+        _copy_file(target if target.exists() else original, staged)
         for source in inputs:
             _check_cancelled()
             detail = import2rpf(str(source), str(staged), enhanced, str(game_dir),

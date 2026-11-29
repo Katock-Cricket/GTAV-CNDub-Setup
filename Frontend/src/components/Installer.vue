@@ -3,7 +3,7 @@
     <v-card class="mx-auto">
       <v-img src="/assets/Nextgen.png" cover></v-img>
       <v-card-title>
-        GTAV中配模组-正式版v1.1
+        GTAV中配模组-正式版v1.2
       </v-card-title>
 
       <v-card-subtitle>

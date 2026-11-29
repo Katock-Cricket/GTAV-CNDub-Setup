@@ -1,3 +1,5 @@
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -80,6 +82,61 @@ class InstallerOperationTests(unittest.TestCase):
         self.start_install()
         self.completed('succeeded')
         self.assertEqual(self.target.read_bytes(), b'patched')
+
+    @unittest.skipUnless(os.name == 'nt', 'Requires Windows ACLs')
+    def test_install_inherits_game_acl_and_repairs_legacy_install(self):
+        users_sid = 'S-1-5-32-545'
+        subprocess.run(
+            ['icacls.exe', str(self.game), '/grant', f'*{users_sid}:(OI)(CI)(RX)'],
+            check=True, capture_output=True,
+        )
+
+        def users_can_read_and_execute(path):
+            script = (
+                "$ErrorActionPreference = 'Stop'; "
+                "$rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute; "
+                "[System.IO.File]::GetAccessControl($env:CNDUB_TEST_FILE).GetAccessRules("
+                "$true, $true, [System.Security.Principal.SecurityIdentifier]) | "
+                f"Where-Object {{ $_.IdentityReference.Value -eq '{users_sid}' "
+                "-and $_.AccessControlType -eq 'Allow' "
+                "-and ($_.FileSystemRights -band $rx) -eq $rx } | "
+                "ForEach-Object { 'RX' }"
+            )
+            result = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                env=dict(os.environ, CNDUB_TEST_FILE=str(path)),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return 'RX' in result.stdout.splitlines()
+
+        self.target.parent.mkdir()
+        hook = self.game / 'dinput8.dll'
+        custom = self.game / 'OpenIV.asi'
+        custom.write_bytes(b'custom loader')
+        for path, data in ((hook, b'loader'), (self.target, b'previous mods')):
+            with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+                private = Path(directory) / path.name
+                private.write_bytes(data)
+                os.replace(private, path)
+
+        self.start_install()
+        self.completed('succeeded')
+        self.assertTrue(users_can_read_and_execute(hook))
+        self.assertTrue(users_can_read_and_execute(self.target))
+        self.assertEqual(hook.read_bytes(), b'loader')
+        self.assertEqual(custom.read_bytes(), b'custom loader')
+        self.assertEqual(self.target.read_bytes(), b'patched')
+
+        (self.game / 'GTA5_Enhanced.exe').touch()
+        # setUp creates the mock game and mock package inside the same temp root.
+        mock_package = self.game.parent
+        for relative in (installer.modloader_path_enhanced, installer.hook_path_enhanced):
+            (mock_package / relative).write_bytes(b'enhanced loader')
+        self.start_install()
+        self.completed('succeeded')
+        self.assertTrue(users_can_read_and_execute(self.game / 'OpenRPF.asi'))
+        self.assertTrue(users_can_read_and_execute(self.game / 'xinput1_4.dll'))
 
     def test_uninstall_error_does_not_block_next_operation(self):
         self.target.mkdir(parents=True)
